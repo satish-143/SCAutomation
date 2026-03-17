@@ -1,8 +1,8 @@
 package com.servicecloud.framework.listeners;
 
 import com.aventstack.extentreports.ExtentReports;
-import com.aventstack.extentreports.Status;
 import com.aventstack.extentreports.ExtentTest;
+import com.aventstack.extentreports.Status;
 import com.servicecloud.framework.config.ConfigReader;
 import com.servicecloud.framework.reporting.ExtentManager;
 import com.servicecloud.framework.reporting.Log;
@@ -11,10 +11,12 @@ import org.testng.ITestContext;
 import org.testng.ITestListener;
 import org.testng.ITestResult;
 
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.lang.reflect.Method;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -22,9 +24,10 @@ public class TestListener implements ITestListener {
 
     private static final ExtentReports extent = ExtentManager.getReporter();
     private static final Map<String, Integer> ATTEMPT_COUNTER = new ConcurrentHashMap<>();
-    private static final ThreadLocal<Boolean> LOG_THIS_ATTEMPT = ThreadLocal.withInitial(() -> true);
+    private static final Map<String, ExtentTest> LATEST_TEST_BY_KEY = new ConcurrentHashMap<>();
     private static final ThreadLocal<Integer> CURRENT_ATTEMPT = new ThreadLocal<>();
     private static final ThreadLocal<Integer> MAX_ATTEMPTS = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> LOG_THIS_ATTEMPT = ThreadLocal.withInitial(() -> true);
 
     @Override
     public void onStart(ITestContext context) {
@@ -33,48 +36,51 @@ public class TestListener implements ITestListener {
 
     @Override
     public void onTestStart(ITestResult result) {
+        String key = buildInvocationKey(result);
         String displayName = buildDisplayName(result);
-        boolean logAttempt = decideLoggingForAttempt(result);
-        LOG_THIS_ATTEMPT.set(logAttempt);
+        int attempt = recordAttempt(key);
+        int maxAttempts = resolveMaxAttempts();
+        String attemptLabel = formatAttemptLabel(attempt, maxAttempts);
 
-        if (logAttempt) {
-            String attemptLabel = formatAttemptLabel();
-            ExtentTest test = extent.createTest(displayName + attemptLabel);
-            ExtentManager.setTest(test);
-            Log.enableSteps(true);
-            Log.info("========== STARTING TEST: " + result.getMethod().getMethodName() + " ==========");
-        } else {
-            ExtentManager.setTest(null);
-            Log.enableSteps(false);
+        LOG_THIS_ATTEMPT.set(true);
+        Log.enableSteps(true);
+
+        Log.info("========== STARTING TEST: " + result.getMethod().getMethodName() + attemptLabel + " ==========");
+
+        if (attempt > 1) {
+            discardPreviousExtentTest(key);
         }
+        ExtentTest test = extent.createTest(displayName + attemptLabel);
+        LATEST_TEST_BY_KEY.put(key, test);
+        ExtentManager.setTest(test);
     }
 
     @Override
     public void onTestSuccess(ITestResult result) {
+        Log.info("========== TEST PASSED: " + result.getMethod().getMethodName() + formatAttemptLabel() + " ==========");
         if (LOG_THIS_ATTEMPT.get()) {
             withExtentTest(test -> test.pass("Test Passed Successfully"));
             ExtentManager.unload();
-            Log.info("========== TEST PASSED: " + result.getMethod().getMethodName() + " ==========");
         }
         Log.enableSteps(true);
     }
 
     @Override
     public void onTestFailure(ITestResult result) {
+        Log.error("========== TEST FAILED: " + result.getMethod().getMethodName() + formatAttemptLabel() + " ==========" , result.getThrowable());
         if (LOG_THIS_ATTEMPT.get()) {
             withExtentTest(test -> attachScreenshotAndThrowable(test, result, Status.FAIL));
             ExtentManager.unload();
-            Log.error("========== TEST FAILED: " + result.getMethod().getMethodName() + " ==========" , result.getThrowable());
         }
         Log.enableSteps(true);
     }
 
     @Override
     public void onTestSkipped(ITestResult result) {
+        Log.warn("========== TEST SKIPPED: " + result.getMethod().getMethodName() + formatAttemptLabel() + " ==========");
         if (LOG_THIS_ATTEMPT.get()) {
             withExtentTest(test -> attachScreenshotAndThrowable(test, result, Status.SKIP));
             ExtentManager.unload();
-            Log.warn("========== TEST SKIPPED: " + result.getMethod().getMethodName() + " ==========");
         }
         Log.enableSteps(true);
     }
@@ -156,28 +162,69 @@ public class TestListener implements ITestListener {
         return methodId + "|" + params;
     }
 
-    /** Returns true if this attempt should be logged to Extent (first or final attempt). */
-    private boolean decideLoggingForAttempt(ITestResult result) {
-        String key = buildInvocationKey(result);
+    private int recordAttempt(String key) {
         int attempt = ATTEMPT_COUNTER.merge(key, 1, Integer::sum);
+        CURRENT_ATTEMPT.set(attempt);
+        return attempt;
+    }
+
+    private int resolveMaxAttempts() {
         int retryLimit = ConfigReader.getInt("retry.count");
         int maxAttempts = retryLimit + 1;
-        CURRENT_ATTEMPT.set(attempt);
         MAX_ATTEMPTS.set(maxAttempts);
-        // Log only once: if no retries, log first attempt; if retries exist, log only final attempt
-        if (retryLimit <= 0) {
-            return attempt == 1;
+        return maxAttempts;
+    }
+
+    private String formatAttemptLabel(int attempt, int maxAttempts) {
+        if (maxAttempts <= 1) {
+            return "";
         }
-        return attempt >= maxAttempts;
+        return " (attempt " + attempt + " of " + maxAttempts + ")";
     }
 
     private String formatAttemptLabel() {
         Integer attempt = CURRENT_ATTEMPT.get();
         Integer max = MAX_ATTEMPTS.get();
-        if (attempt == null || max == null) {
+        if (attempt == null || max == null || max <= 1) {
             return "";
         }
         return " (attempt " + attempt + " of " + max + ")";
+    }
+
+    private void discardPreviousExtentTest(String key) {
+        ExtentTest previous = LATEST_TEST_BY_KEY.remove(key);
+        if (previous == null) {
+            return;
+        }
+
+        try {
+            Method removeMethod = ExtentReports.class.getMethod("removeTest", ExtentTest.class);
+            removeMethod.invoke(extent, previous);
+            return;
+        } catch (Exception ignored) {
+            // removeTest not available; fall back to model cleanup
+        }
+
+        try {
+            Object model = previous.getModel();
+            clearCollection(model, "getLogs");
+            clearCollection(model, "getMedia");
+            clearCollection(model, "getNodes");
+        } catch (Exception e) {
+            Log.warn("Could not discard previous attempt for test key: " + key);
+        }
+    }
+
+    private void clearCollection(Object target, String methodName) {
+        try {
+            Method m = target.getClass().getMethod(methodName);
+            Object value = m.invoke(target);
+            if (value instanceof Collection<?>) {
+                ((Collection<?>) value).clear();
+            }
+        } catch (Exception ignored) {
+            // Best-effort cleanup; ignore if method is missing or inaccessible
+        }
     }
 
 }
